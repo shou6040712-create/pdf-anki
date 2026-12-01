@@ -69,10 +69,20 @@ input[type=number],input[type=text]{font:inherit;font-size:16px;border:1px solid
 .pg input{width:64px;text-align:center}
 #zoomLbl{min-width:58px;text-align:center;font-size:14px;color:var(--sub);flex:none}
 #scroller{flex:1;overflow:auto;background:var(--soft);position:relative;touch-action:pan-x pan-y;-webkit-overflow-scrolling:touch;overscroll-behavior:contain}
-#stage{position:relative;margin:16px auto;background:#fff;box-shadow:0 1px 4px rgba(0,0,0,.12);transform-origin:0 0;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
-#stage canvas{position:absolute;inset:0;width:100%;height:100%;display:block}
-#marks{position:absolute;inset:0;width:100%;height:100%;overflow:visible}
-#stage.drawing{cursor:crosshair}
+#pages{position:relative;padding:12px 16px 40px;transform-origin:0 0;min-width:100%;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+.pw{position:relative;margin:0 auto 26px;background:#fff;box-shadow:0 1px 4px rgba(0,0,0,.12)}
+.pw::after{content:attr(data-n);position:absolute;left:0;right:0;bottom:-20px;text-align:center;font-size:12px;color:#9aa0a6}
+.pw{overflow:hidden}
+.pin{position:absolute;left:0;top:0}
+.pin canvas{position:absolute;inset:0;width:100%;height:100%;display:block}
+.pin svg.mk{position:absolute;inset:0;width:100%;height:100%;overflow:visible}
+/* つなげて表示（SMARTOON風）：すき間・影・ページ番号なし、画面幅いっぱい */
+#scroller.seamless{background:#fff}
+#pages.seamless{padding:0 0 40px}
+#pages.seamless .pw{margin:0 auto;box-shadow:none}
+#pages.seamless .pw::after{display:none}
+#pages.single .pw:not(.cur){display:none}
+#pages.drawing{cursor:crosshair}
 .swatch{width:34px;height:34px;min-width:34px;min-height:34px;border-radius:50%;border:2px solid #fff;box-shadow:0 0 0 1px var(--line);padding:0;flex:none}
 .swatch[aria-pressed="true"]{box-shadow:0 0 0 2px var(--accent)}
 .wbox{display:flex;align-items:center;gap:6px;flex:none;font-size:13px;color:var(--sub)}
@@ -116,7 +126,7 @@ input[type=number],input[type=text]{font:inherit;font-size:16px;border:1px solid
   .wbox input{width:84px}
   .seg button{padding:0 9px}
   #countLbl{font-size:12px}
-  #stage{margin:8px auto}
+  #pages:not(.seamless){padding:8px 8px 40px}
   .title{display:none}
   #studyBtn{display:none}
   .sl.studyT{display:inline-block;font-weight:600}
@@ -170,7 +180,7 @@ input[type=number],input[type=text]{font:inherit;font-size:16px;border:1px solid
     <button id="studyBtnTop" class="sl studyT" aria-pressed="false">暗記</button>
   </div>
   <div id="scroller">
-    <div id="stage"><svg id="marks" xmlns="http://www.w3.org/2000/svg"></svg></div>
+    <div id="pages"></div>
     <div id="loading" hidden>読み込み中…</div>
   </div>
   <div class="bar bottom">
@@ -386,7 +396,7 @@ let toastT = 0;
 function toast(msg) { const t = $('#toast'); t.textContent = msg; t.classList.add('on'); clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('on'), 2600); }
 
 /* ================= 状態 ================= */
-const settings = { cover: 'paper', fingerDraw: false, color: PALETTE[0], width: 14, cloudSync: false /* 将来のiCloud同期用。初期値オフ */ };
+const settings = { cover: 'paper', fingerDraw: false, color: PALETTE[0], width: 14, view: 'scroll', layout: '', trim: true, cloudSync: false /* 将来のiCloud同期用。初期値オフ */ };
 const S = {
   doc: null, pdf: null, page: 1, scale: 1, fit: true, baseW: 600, baseH: 800, canvasPx: 1,
   marks: { id: '', pages: {}, tomb: {} }, tool: 'pen', study: false, scope: 'page', revealed: new Set(),
@@ -710,101 +720,248 @@ async function dataInfo() {
 async function settingsDialog() {
   const r = await dialog({ title: '表示の設定', checks: [
     { label: '暗記モードの隠し方を「マーカー色で塗りつぶす」にする（オフ＝背景と同じ色で覆う）', checked: settings.cover === 'color' },
-    { label: '指でもマーカーを引けるようにする（オフ＝指はスクロール専用、Apple Pencil・マウスで描画）', checked: settings.fingerDraw }],
-    buttons: [{ label: '保存', value: '__checks', kind: 'primary' }, { label: 'キャンセル', value: null }] });
+    { label: '指でもマーカーを引けるようにする（オフ＝指はスクロール専用、Apple Pencil・マウスで描画）', checked: settings.fingerDraw },
+    { label: '「つなげて表示」のとき、ページの白い余白を自動でカットする', checked: settings.trim !== false }],
+    buttons: [{ label: '保存', value: '__checks', kind: 'primary' }, { label: 'ページの表示方法を変える', value: 'mode' }, { label: 'キャンセル', value: null }] });
+  if (r === 'mode') return viewModeDialog();
   if (!r) return;
   settings.cover = r[0] ? 'color' : 'paper'; settings.fingerDraw = r[1];
-  saveSettings(); applyTouchMode(); renderMarks();
+  saveSettings(); applyTouchMode(); renderAllMarks();
+  if ((settings.trim !== false) !== r[2]) { settings.trim = r[2]; saveSettings(); if (P.length) relayout(); }
 }
 
-/* ================= 閲覧画面 ================= */
-const scroller = $('#scroller'), stage = $('#stage'), svg = $('#marks');
-let pdfCanvas = null;
+/* ================= 閲覧画面（全ページを縦につなげて表示） =================
+ ・各ページは「PDF画像(canvas)」と「マーカー(SVG)」の重ね合わせ。マーカーはPDF座標で保存するので拡大縮小してもずれない
+ ・メモリ対策：画面の近くのページだけ描画し、離れたページの画像は解放する（iPadのSafariはメモリ上限が厳しいため） */
+const scroller = $('#scroller'), pagesEl = $('#pages');
+let P = [];            // ページ情報 {n, w, h, wrap, svg, canvas, px, bg}
+const near = new Set(); // 画面付近にあるページ番号
+let io = null;
+const MAXKEEP = 8;      // 同時に保持するページ画像の上限
 
 async function openViewer(id) {
   const doc = await DB.get('docs', id); const file = await DB.get('files', id);
   if (!doc || !file) { toast('PDF本体が見つかりません'); return; }
-  $('#home').hidden = true; $('#viewer').hidden = false; $('#loading').hidden = false;
+  $('#home').hidden = true; $('#viewer').hidden = false;
+  const ld = $('#loading'); ld.hidden = false; ld.textContent = '読み込み中…';
   $('#vTitle').textContent = doc.name;
   try { S.pdf = await openPdf(new Uint8Array(file.data)); }
-  catch (e) { $('#loading').hidden = true; await dialog({ title: '開けませんでした', text: String(e && e.message || e) }); closeViewer(); return; }
+  catch (e) { ld.hidden = true; await dialog({ title: '開けませんでした', text: String(e && e.message || e) }); closeViewer(); return; }
   const m = await DB.get('marks', id);
   S.doc = doc; S.marks = { id, pages: m ? sanitizePages(m.pages) : {}, tomb: m ? sanitizeTomb(m.tomb) : {} };
   S.undo = []; S.redo = []; S.revealed.clear(); S.study = false;
-  S.page = clamp(doc.lastPage || 1, 1, S.pdf.numPages);
+  const n = S.pdf.numPages;
+  S.page = clamp(doc.lastPage || 1, 1, n);
   S.fit = doc.view ? doc.view.fit !== false : true; S.scale = doc.view && doc.view.scale || 1;
-  doc.openedAt = Date.now(); doc.pages = S.pdf.numPages; DB.put('docs', doc);
-  $('#pageTotal').textContent = '/ ' + S.pdf.numPages;
+  S.layout = curLayout(); S.continuous = S.layout !== 'single';
+  doc.openedAt = Date.now(); doc.pages = n; DB.put('docs', doc);
+  $('#pageTotal').textContent = '/ ' + n;
+  // 全ページのサイズを取得してページ枠を作る（画像の描画は後で必要な分だけ）
+  P = []; pagesEl.textContent = ''; near.clear();
+  const pdf = S.pdf;
+  for (let i = 1; i <= n; i++) {
+    const pg = await pdf.getPage(i); if (pdf !== S.pdf) return;
+    const v = pg.getViewport({ scale: 1 });
+    const w = document.createElement('div'); w.className = 'pw'; w.dataset.n = i;
+    const pin = document.createElement('div'); pin.className = 'pin';
+    const s = document.createElementNS(SVGNS, 'svg'); s.setAttribute('viewBox', `0 0 ${v.width} ${v.height}`); s.setAttribute('class', 'mk');
+    pin.append(s); w.append(pin); pagesEl.append(w);
+    P.push({ n: i, w: v.width, h: v.height, wrap: w, pin, svg: s, canvas: null, px: 0, bg: new Map() });
+    if (i % 25 === 0) ld.textContent = `読み込み中… ${i} / ${n}ページ`;
+  }
+  S.crop = doc.crop && doc.crop.v === 1 ? doc.crop : null;
+  if (S.layout === 'seamless' && settings.trim !== false && !S.crop) { ld.textContent = '余白を調整中…'; await ensureCrop(); if (pdf !== S.pdf) return; }
   updateStudyUI(); updateToolUI(); applyTouchMode();
-  await renderPage(true);
-  $('#loading').hidden = true;
+  layoutPages(); renderAllMarks();
+  io = new IntersectionObserver(ents => {
+    for (const e of ents) { const k = +e.target.dataset.n; if (e.isIntersecting) near.add(k); else near.delete(k); }
+    pump(); detectPage();
+  }, { root: scroller, rootMargin: '120% 0px 120% 0px' });
+  for (const p of P) io.observe(p.wrap);
+  showPage(S.page, true);
+  ld.hidden = true;
 }
 async function closeViewer() {
   await flushSave();
+  if (io) { io.disconnect(); io = null; }
+  for (const p of P) if (p.canvas) p.canvas.width = 0;
+  P = []; near.clear(); pagesEl.textContent = '';
   if (S.pdf) { try { S.pdf.destroy(); } catch (e) {} S.pdf = null; }
-  if (pdfCanvas) { pdfCanvas.width = 0; pdfCanvas.remove(); pdfCanvas = null; }
   S.doc = null; $('#viewer').hidden = true; $('#home').hidden = false; renderHome();
+  if (window.__needReload) location.reload();
 }
-const fitScale = () => Math.max(0.2, (scroller.clientWidth - 32) / S.baseW);
-function layoutStage() {
-  stage.style.width = Math.round(S.baseW * S.scale) + 'px';
-  stage.style.height = Math.round(S.baseH * S.scale) + 'px';
-  svg.setAttribute('viewBox', `0 0 ${S.baseW} ${S.baseH}`);
+/* 表示方法：seamless＝つなげて表示（すき間なし・余白カット）／gap＝ページ区切りあり／single＝1ページずつ */
+function curLayout() { return settings.layout || (settings.view === 'single' ? 'single' : 'seamless'); }
+const NOCROP = { l: 0, t: 0, r: 0, b: 0 };
+function cropOf(p) {
+  const c = (S.layout === 'seamless' && settings.trim !== false && S.crop) ? S.crop : NOCROP;
+  return { l: Math.min(c.l, p.w * 0.3), r: Math.min(c.r, p.w * 0.3), t: Math.min(c.t, p.h * 0.3), b: Math.min(c.b, p.h * 0.3) };
+}
+const visW = p => { const c = cropOf(p); return p.w - c.l - c.r; };
+const maxW = () => P.reduce((a, p) => Math.max(a, visW(p)), 1);
+const sidePad = () => S.layout === 'seamless' ? 0 : 32;
+const fitScale = () => Math.max(0.2, (scroller.clientWidth - sidePad()) / maxW());
+/* 余白の自動検出：数ページを小さく描画し、全ページ共通で白い部分だけをカット（内容は切らないよう安全マージン付き） */
+async function ensureCrop() {
+  const pdf = S.pdf, n = P.length; const idx = new Set();
+  const K = Math.min(n, 8); for (let i = 0; i < K; i++) idx.add(Math.floor(i * (n - 1) / Math.max(1, K - 1)) + 1);
+  let c = null;
+  for (const k of idx) {
+    try {
+      const page = await pdf.getPage(k); const v1 = page.getViewport({ scale: 1 }); const s = 260 / v1.width;
+      const vp = page.getViewport({ scale: s }); const cv = document.createElement('canvas'); cv.width = Math.ceil(vp.width); cv.height = Math.ceil(vp.height);
+      const ctx = cv.getContext('2d'); ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, cv.width, cv.height);
+      await page.render({ canvasContext: ctx, viewport: vp }).promise;
+      const d = ctx.getImageData(0, 0, cv.width, cv.height).data; let x0 = 1e9, y0 = 1e9, x1 = -1, y1 = -1;
+      for (let y = 0; y < cv.height; y++) for (let x = 0; x < cv.width; x++) { const i = (y * cv.width + x) * 4; if (d[i] < 238 || d[i + 1] < 238 || d[i + 2] < 238) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; } }
+      cv.width = 0;
+      if (x1 < 0) continue;   // 白紙ページは判定に使わない
+      const m = { l: x0 / s, t: y0 / s, r: v1.width - (x1 + 1) / s, b: v1.height - (y1 + 1) / s };
+      c = c ? { l: Math.min(c.l, m.l), t: Math.min(c.t, m.t), r: Math.min(c.r, m.r), b: Math.min(c.b, m.b) } : m;
+    } catch (e) {}
+  }
+  const PAD = 10;  // 安全マージン（pt）
+  S.crop = c ? { v: 1, l: Math.max(0, c.l - PAD), t: Math.max(0, c.t - PAD), r: Math.max(0, c.r - PAD), b: Math.max(0, c.b - PAD) } : { v: 1, ...NOCROP };
+  if (S.doc) { S.doc.crop = S.crop; DB.put('docs', S.doc); }
+}
+function layoutPages() {
+  if (!P.length) return;
+  if (S.fit) S.scale = fitScale();
+  for (const p of P) {
+    const c = cropOf(p), sc = S.scale;
+    p.wrap.style.width = Math.round((p.w - c.l - c.r) * sc) + 'px'; p.wrap.style.height = Math.round((p.h - c.t - c.b) * sc) + 'px';
+    p.pin.style.width = (p.w * sc) + 'px'; p.pin.style.height = (p.h * sc) + 'px';
+    p.pin.style.left = (-c.l * sc) + 'px'; p.pin.style.top = (-c.t * sc) + 'px';
+  }
+  pagesEl.style.width = Math.max(scroller.clientWidth, Math.round(maxW() * S.scale) + sidePad()) + 'px';
+  pagesEl.classList.toggle('single', !S.continuous);
+  pagesEl.classList.toggle('seamless', S.layout === 'seamless');
+  scroller.classList.toggle('seamless', S.layout === 'seamless');
   $('#zoomLbl').textContent = Math.round(S.scale * 100) + '%';
   $('#fitBtn').setAttribute('aria-pressed', String(S.fit));
 }
-let renderSeq = 0, renderTask = null;
-async function renderPage(scrollTop) {
-  if (!S.pdf) return;
-  const seq = ++renderSeq;
-  const page = await S.pdf.getPage(S.page);
-  if (seq !== renderSeq) return;
-  const v1 = page.getViewport({ scale: 1 });
-  const pageChanged = S.baseW !== v1.width || S.baseH !== v1.height;
-  S.baseW = v1.width; S.baseH = v1.height;
-  if (S.fit) S.scale = fitScale();
-  layoutStage();
-  $('#pageIn').value = S.page;
-  $('#prevBtn').disabled = S.page <= 1; $('#nextBtn').disabled = S.page >= S.pdf.numPages;
-  if (scrollTop) scroller.scrollTop = 0;
-  if (pageChanged || scrollTop) renderMarks();
-  // 高精細描画（iPadのキャンバス上限を超えないよう制限）
-  let px = S.scale * Math.min(window.devicePixelRatio || 1, 3);
-  const MAXPX = 14e6;
-  if (v1.width * v1.height * px * px > MAXPX) px = Math.sqrt(MAXPX / (v1.width * v1.height));
-  const vp = page.getViewport({ scale: px });
-  const c = document.createElement('canvas'); c.width = Math.floor(vp.width); c.height = Math.floor(vp.height);
-  if (renderTask) { try { renderTask.cancel(); } catch (e) {} }
-  renderTask = page.render({ canvasContext: c.getContext('2d'), viewport: vp });
-  try { await renderTask.promise; } catch (e) { c.width = 0; return; }
-  if (seq !== renderSeq) { c.width = 0; return; }
-  if (pdfCanvas) { pdfCanvas.width = 0; pdfCanvas.remove(); }
-  pdfCanvas = c; stage.insertBefore(c, svg); S.canvasPx = px; bgCache.clear();
-  renderMarks();
+function setCurPage(n) {
+  if (!P.length) return;
+  n = clamp(n, 1, P.length);
+  const changed = n !== S.page; S.page = n;
+  $('#pageIn').value = n;
+  $('#prevBtn').disabled = n <= 1; $('#nextBtn').disabled = n >= P.length;
+  for (const p of P) p.wrap.classList.toggle('cur', p.n === n);
+  if (changed) { updateCount(); if (S.doc) { S.doc.lastPage = n; clearTimeout(setCurPage.t); setCurPage.t = setTimeout(() => S.doc && DB.put('docs', S.doc), 600); } }
 }
-function goPage(n) {
-  if (!S.pdf) return;
-  n = clamp(n | 0, 1, S.pdf.numPages);
-  if (n === S.page) { $('#pageIn').value = n; return; }
-  S.page = n; S.doc.lastPage = n; DB.put('docs', S.doc);
-  renderPage(true); updateCount();
+/* ページへ移動（縦スクロール表示ではそのページまでスクロール） */
+function showPage(n, instant) {
+  if (!P.length) return;
+  n = clamp(n | 0, 1, P.length);
+  setCurPage(n);
+  if (S.continuous) scroller.scrollTop = P[n - 1].wrap.offsetTop - (S.layout === 'seamless' ? 0 : 8);
+  else scroller.scrollTop = 0;
+  pump();
+}
+function goPage(n) { showPage(n); }
+/* 画面の上から1/3の位置にあるページを「現在のページ」とする */
+let detT = 0;
+function detectPage() {
+  if (!S.continuous || !P.length) return;
+  const sr = scroller.getBoundingClientRect(); const y = sr.top + sr.height * 0.33;
+  let best = 0, bestD = 1e9;
+  for (const k of near) {
+    const r = P[k - 1].wrap.getBoundingClientRect();
+    const d = y < r.top ? r.top - y : (y > r.bottom ? y - r.bottom : 0);
+    if (d < bestD) { bestD = d; best = k; }
+  }
+  if (best) setCurPage(best);
+}
+scroller.addEventListener('scroll', () => { if (!detT) detT = requestAnimationFrame(() => { detT = 0; detectPage(); }); }, { passive: true });
+
+/* ---------- ページ画像の描画（近い順に1枚ずつ） ---------- */
+function desiredPx(p) {
+  let px = S.scale * Math.min(window.devicePixelRatio || 1, 3);
+  const MAXPX = 12e6;
+  if (p.w * p.h * px * px > MAXPX) px = Math.sqrt(MAXPX / (p.w * p.h));
+  return px;
+}
+let pumping = false, pumpT = 0;
+async function pump() {
+  if (pumping) return; pumping = true;
+  try {
+    while (S.pdf && P.length) {
+      const list = [...near].map(k => P[k - 1]).filter(p => p && (S.continuous || p.n === S.page) && Math.abs(p.px - desiredPx(p)) > 1e-3);
+      if (!list.length) break;
+      list.sort((a, b) => Math.abs(a.n - S.page) - Math.abs(b.n - S.page));
+      await renderOne(list[0]);
+      freeFar();
+    }
+  } finally { pumping = false; }
+}
+async function renderOne(p) {
+  const pdf = S.pdf; const px = desiredPx(p);
+  try {
+    const page = await pdf.getPage(p.n);
+    const vp = page.getViewport({ scale: px });
+    const c = document.createElement('canvas'); c.width = Math.floor(vp.width); c.height = Math.floor(vp.height);
+    await page.render({ canvasContext: c.getContext('2d'), viewport: vp }).promise;
+    if (pdf !== S.pdf || !P.includes(p)) { c.width = 0; return; }
+    if (p.canvas) { p.canvas.width = 0; p.canvas.remove(); }
+    p.canvas = c; p.pin.insertBefore(c, p.svg); p.px = px; p.bg.clear();
+    if (S.study && settings.cover !== 'color') renderMarks(p.n);
+  } catch (e) { p.px = px; }
+}
+function freeFar() {
+  const have = P.filter(p => p.canvas);
+  if (have.length <= MAXKEEP) return;
+  have.filter(p => !near.has(p.n)).sort((a, b) => Math.abs(b.n - S.page) - Math.abs(a.n - S.page))
+    .slice(0, have.length - MAXKEEP).forEach(p => { p.canvas.width = 0; p.canvas.remove(); p.canvas = null; p.px = 0; });
+}
+
+/* ---------- 拡大縮小（指の下の位置を保つ） ---------- */
+function focusAt(cx, cy) {
+  let n = S.page, bestD = 1e9;
+  for (const k of (near.size ? near : [S.page])) {
+    const r = P[k - 1].wrap.getBoundingClientRect();
+    const d = cy < r.top ? r.top - cy : (cy > r.bottom ? cy - r.bottom : 0);
+    if (d < bestD) { bestD = d; n = k; }
+  }
+  const r = P[n - 1].pin.getBoundingClientRect();
+  return { n, px: (cx - r.left) / S.scale, py: (cy - r.top) / S.scale, cx, cy };
+}
+function keepFocus(f) {
+  const r = P[f.n - 1].pin.getBoundingClientRect();
+  scroller.scrollLeft += (r.left + f.px * S.scale) - f.cx;
+  scroller.scrollTop += (r.top + f.py * S.scale) - f.cy;
 }
 function setScale(ns, focus) {
-  // focus: {px,py(PDF座標), cx,cy(画面座標)} → 拡大縮小後も同じ位置が指の下に来るよう調整
-  ns = clamp(ns, 0.25, 6); S.fit = false; S.scale = ns; layoutStage();
-  if (focus) {
-    const r = stage.getBoundingClientRect();
-    scroller.scrollLeft += (r.left + focus.px * ns) - focus.cx;
-    scroller.scrollTop += (r.top + focus.py * ns) - focus.cy;
-  }
-  saveView(); clearTimeout(setScale.t); setScale.t = setTimeout(() => renderPage(false), 120);
+  if (!P.length) return;
+  S.fit = false; S.scale = clamp(ns, 0.25, 6); layoutPages();
+  if (focus) keepFocus(focus);
+  saveView(); clearTimeout(pumpT); pumpT = setTimeout(pump, 120);
 }
-function zoomBy(k) {
-  const sr = scroller.getBoundingClientRect(), r = stage.getBoundingClientRect();
-  const cx = sr.left + sr.width / 2, cy = sr.top + sr.height / 2;
-  setScale(S.scale * k, { px: (cx - r.left) / S.scale, py: (cy - r.top) / S.scale, cx, cy });
+function centerFocus() { const sr = scroller.getBoundingClientRect(); return focusAt(sr.left + sr.width / 2, sr.top + sr.height / 3); }
+function zoomBy(k) { if (P.length) setScale(S.scale * k, centerFocus()); }
+function fitWidth() {
+  if (!P.length) return;
+  const f = centerFocus(); S.fit = true; layoutPages(); keepFocus(f);
+  scroller.scrollLeft = 0; saveView(); clearTimeout(pumpT); pumpT = setTimeout(pump, 120);
 }
 function saveView() { if (S.doc) { S.doc.view = { fit: S.fit, scale: S.scale }; clearTimeout(saveView.t); saveView.t = setTimeout(() => S.doc && DB.put('docs', S.doc), 500); } }
+async function setViewMode(mode) {
+  if (mode === true) mode = 'single'; else if (mode === false) mode = 'seamless';
+  settings.layout = mode; saveSettings();
+  if (!P.length) return;
+  S.layout = mode; S.continuous = mode !== 'single';
+  if (mode === 'seamless' && settings.trim !== false && !S.crop) await ensureCrop();
+  const pg = S.page; layoutPages(); renderAllMarks(); showPage(pg);
+}
+async function relayout() {
+  if (S.layout === 'seamless' && settings.trim !== false && !S.crop) await ensureCrop();
+  const pg = S.page; layoutPages(); showPage(pg);
+}
+async function viewModeDialog() {
+  const cur = P.length ? S.layout : curLayout(); const mk = (m, l) => ({ label: l + (cur === m ? '（現在）' : ''), value: m, kind: cur === m ? 'primary' : '' });
+  const v = await dialog({ title: 'ページの表示方法', text: '「つなげて表示」は、ページの境目と余白をなくして縦に1本につなげます（縦読みマンガのような表示）。', buttons: [
+    mk('seamless', 'つなげて表示（すき間なし）'), mk('gap', '縦スクロール（ページ区切りあり）'), mk('single', '1ページずつ'), { label: '閉じる', value: null }] });
+  if (v) setViewMode(v);
+}
 
 /* ---------- マーカー描画（SVG：PDF座標で保存するため拡大縮小してもずれない） ---------- */
 const pageMarks = (p = S.page) => (S.marks.pages[p] || (S.marks.pages[p] = []));
@@ -824,37 +981,35 @@ function bbox(m) {
   const h = m.w / 2; return [x0 - h, y0 - h, x1 - x0 + m.w, y1 - y0 + m.w];
 }
 /* 「背景と同じ色」：マーカー周辺のPDF画素を調べて最も多い色で覆う */
-const bgCache = new Map();
-function bgColor(m) {
-  if (bgCache.has(m.id)) return bgCache.get(m.id);
+function bgColor(m, pg) {
+  if (!pg || !pg.canvas || !pg.canvas.width) return '#ffffff';
+  if (pg.bg.has(m.id)) return pg.bg.get(m.id);
   let col = '#ffffff';
-  if (pdfCanvas && pdfCanvas.width) {
-    try {
-      const ctx = pdfCanvas.getContext('2d'); const k = S.canvasPx;
-      const [x, y, w, h] = bbox(m); const pad = 3;
-      const pts = []; const X0 = x - pad, Y0 = y - pad, X1 = x + w + pad, Y1 = y + h + pad;
-      for (let i = 0; i <= 4; i++) { const t = i / 4; pts.push([X0 + (X1 - X0) * t, Y0], [X0 + (X1 - X0) * t, Y1]); }
-      pts.push([X0, (Y0 + Y1) / 2], [X1, (Y0 + Y1) / 2]);
-      const cnt = new Map();
-      for (const [px, py] of pts) {
-        const cx = clamp(Math.round(px * k), 0, pdfCanvas.width - 1), cy = clamp(Math.round(py * k), 0, pdfCanvas.height - 1);
-        const d = ctx.getImageData(cx, cy, 1, 1).data;
-        const a = d[3] / 255; const r = Math.round(d[0] * a + 255 * (1 - a)), g = Math.round(d[1] * a + 255 * (1 - a)), b = Math.round(d[2] * a + 255 * (1 - a));
-        const key = ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4);
-        const e = cnt.get(key) || { n: 0, r: 0, g: 0, b: 0 }; e.n++; e.r += r; e.g += g; e.b += b; cnt.set(key, e);
-      }
-      let best = null; for (const e of cnt.values()) if (!best || e.n > best.n || (e.n === best.n && e.r + e.g + e.b > best.r + best.g + best.b)) best = e;
-      if (best) col = '#' + [best.r, best.g, best.b].map(v => Math.round(v / best.n).toString(16).padStart(2, '0')).join('');
-    } catch (e) {}
-  }
-  bgCache.set(m.id, col); return col;
+  try {
+    const cv = pg.canvas, ctx = cv.getContext('2d'); const k = pg.px;
+    const [x, y, w, h] = bbox(m); const pad = 3;
+    const pts = []; const X0 = x - pad, Y0 = y - pad, X1 = x + w + pad, Y1 = y + h + pad;
+    for (let i = 0; i <= 4; i++) { const t = i / 4; pts.push([X0 + (X1 - X0) * t, Y0], [X0 + (X1 - X0) * t, Y1]); }
+    pts.push([X0, (Y0 + Y1) / 2], [X1, (Y0 + Y1) / 2]);
+    const cnt = new Map();
+    for (const [px, py] of pts) {
+      const cx = clamp(Math.round(px * k), 0, cv.width - 1), cy = clamp(Math.round(py * k), 0, cv.height - 1);
+      const d = ctx.getImageData(cx, cy, 1, 1).data;
+      const a = d[3] / 255; const r = Math.round(d[0] * a + 255 * (1 - a)), g = Math.round(d[1] * a + 255 * (1 - a)), b = Math.round(d[2] * a + 255 * (1 - a));
+      const key = ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4);
+      const e = cnt.get(key) || { n: 0, r: 0, g: 0, b: 0 }; e.n++; e.r += r; e.g += g; e.b += b; cnt.set(key, e);
+    }
+    let best = null; for (const e of cnt.values()) if (!best || e.n > best.n || (e.n === best.n && e.r + e.g + e.b > best.r + best.g + best.b)) best = e;
+    if (best) col = '#' + [best.r, best.g, best.b].map(v => Math.round(v / best.n).toString(16).padStart(2, '0')).join('');
+  } catch (e) {}
+  pg.bg.set(m.id, col); return col;
 }
-function drawMark(m, parent) {
+function drawMark(m, parent, pg) {
   const g = el('g', { 'data-id': m.id });
   const hidden = S.study && !S.revealed.has(m.id);
   const c = safeColor(m.c);
   if (hidden) {
-    const fill = settings.cover === 'color' ? c : bgColor(m);
+    const fill = settings.cover === 'color' ? c : bgColor(m, pg);
     if (m.t === 'r') {
       const [x, y, w, h] = bbox(m);
       g.append(el('rect', { x, y, width: w, height: h, rx: 2, fill, stroke: '#9aa3ad', 'stroke-width': 0.8, 'stroke-dasharray': '3 2' }));
@@ -874,12 +1029,14 @@ function drawMark(m, parent) {
   }
   parent.append(g);
 }
-function renderMarks() {
-  svg.textContent = '';
-  const live = el('g', { id: 'live' });
-  for (const m of (S.marks.pages[S.page] || [])) drawMark(m, svg);
-  svg.append(live); updateCount();
+function renderMarks(n = S.page) {
+  const pg = P[n - 1]; if (!pg) return;
+  pg.svg.textContent = '';
+  for (const m of (S.marks.pages[n] || [])) drawMark(m, pg.svg, pg);
+  pg.svg.append(el('g', { class: 'live' }));
+  updateCount();
 }
+function renderAllMarks() { for (const p of P) renderMarks(p.n); }
 
 /* ---------- 当たり判定（タップで表示・消しゴム） ---------- */
 function distSeg(px, py, ax, ay, bx, by) {
@@ -887,8 +1044,8 @@ function distSeg(px, py, ax, ay, bx, by) {
   let t = L ? ((px - ax) * dx + (py - ay) * dy) / L : 0; t = clamp(t, 0, 1);
   return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
 }
-function hitTest(pt, tol) {
-  const arr = S.marks.pages[S.page] || []; const hits = [];
+function hitTest(pt, tol, n = S.page) {
+  const arr = S.marks.pages[n] || []; const hits = [];
   for (let i = arr.length - 1; i >= 0; i--) {
     const m = arr[i];
     if (m.t === 'r') { const [x, y, w, h] = bbox(m); if (pt[0] >= x - tol && pt[0] <= x + w + tol && pt[1] >= y - tol && pt[1] <= y + h + tol) hits.push(m); }
@@ -920,8 +1077,8 @@ function doOp(op) {
 function undo() { const op = S.undo.pop(); if (!op) return; applyOp(op, true); S.redo.push(op); afterEdit(op.page); }
 function redo() { const op = S.redo.pop(); if (!op) return; applyOp(op, false); S.undo.push(op); afterEdit(op.page); }
 function afterEdit(page) {
-  updateToolUI(); scheduleSave();
-  if (page !== S.page) goPage(page); else renderMarks();
+  updateToolUI(); scheduleSave(); renderMarks(page);
+  if (page !== S.page && !near.has(page)) showPage(page); else if (page !== S.page) setCurPage(page);
 }
 let saveT = 0, dirty = false;
 function scheduleSave() { dirty = true; clearTimeout(saveT); saveT = setTimeout(flushSave, 400); }
@@ -935,29 +1092,32 @@ async function flushSave() {
 }
 
 /* ---------- ペン入力（Apple Pencil / マウス / 指） ---------- */
-function toPage(e) { const r = stage.getBoundingClientRect(); return [(e.clientX - r.left) / S.scale, (e.clientY - r.top) / S.scale]; }
+function toPage(e, n) { const r = P[n - 1].pin.getBoundingClientRect(); return [(e.clientX - r.left) / S.scale, (e.clientY - r.top) / S.scale]; }
 const canDraw = e => !S.study && (e.pointerType === 'pen' || (e.pointerType === 'mouse' && e.button === 0) || (e.pointerType === 'touch' && settings.fingerDraw));
 let cur = null, tap = null, activeTouches = 0;
-stage.addEventListener('pointerdown', e => {
+pagesEl.addEventListener('pointerdown', e => {
   if (e.pointerType === 'touch') activeTouches++;
-  tap = { x: e.clientX, y: e.clientY, t: Date.now(), id: e.pointerId };
+  const w = e.target.closest && e.target.closest('.pw');
+  tap = w ? { x: e.clientX, y: e.clientY, t: Date.now(), id: e.pointerId, n: +w.dataset.n } : null;
   if (activeTouches > 1) { cancelDraw(); return; }
-  if (!canDraw(e)) return;
-  e.preventDefault(); try { stage.setPointerCapture(e.pointerId); } catch (er) {}
-  const pt = toPage(e);
-  if (S.tool === 'erase') { cur = { id: e.pointerId, erase: true, del: [] }; eraseAt(pt); return; }
+  if (!w || !canDraw(e)) return;
+  const n = +w.dataset.n;
+  e.preventDefault(); try { pagesEl.setPointerCapture(e.pointerId); } catch (er) {}
+  setCurPage(n);
+  const pt = toPage(e, n);
+  if (S.tool === 'erase') { cur = { id: e.pointerId, n, erase: true, del: [] }; eraseAt(pt); return; }
   const m = { id: uid(), c: settings.color };
   if (S.tool === 'rect') { m.t = 'r'; m.r = [pt[0], pt[1], 0, 0]; }
   else { m.t = 's'; m.w = settings.width; m.p = S.tool === 'line' ? [pt, pt.slice()] : [pt]; m.line = S.tool === 'line'; }
-  cur = { id: e.pointerId, m, start: pt };
+  cur = { id: e.pointerId, n, m, start: pt };
   drawLive();
 });
-stage.addEventListener('pointermove', e => {
+pagesEl.addEventListener('pointermove', e => {
   if (!cur || e.pointerId !== cur.id) return;
   e.preventDefault();
   const evs = e.getCoalescedEvents ? e.getCoalescedEvents() : [e];
   for (const ev of (evs.length ? evs : [e])) {
-    const pt = toPage(ev);
+    const pt = toPage(ev, cur.n);
     if (cur.erase) { eraseAt(pt); continue; }
     const m = cur.m;
     if (m.t === 'r') { m.r[2] = pt[0] - m.r[0]; m.r[3] = pt[1] - m.r[1]; }
@@ -975,46 +1135,50 @@ stage.addEventListener('pointermove', e => {
 function endPointer(e, cancelled) {
   if (e.pointerType === 'touch') activeTouches = Math.max(0, activeTouches - 1);
   if (cur && e.pointerId === cur.id) {
+    const n = cur.n;
     if (cancelled) cancelDraw();
-    else if (cur.erase) { const del = cur.del; cur = null; if (del.length) { S.undo.push({ page: S.page, add: [], del }); S.redo.length = 0; updateToolUI(); scheduleSave(); } renderMarks(); }
+    else if (cur.erase) { const del = cur.del; cur = null; if (del.length) { S.undo.push({ page: n, add: [], del }); S.redo.length = 0; updateToolUI(); scheduleSave(); } renderMarks(n); }
     else {
-      const m = cur.m; cur = null; delete m.line;
+      const m = cur.m; cancelDraw(); delete m.line;
       let ok = true;
       if (m.t === 'r') { const [, , w, h] = bbox(m); ok = w > 3 && h > 3; m.r = bbox(m).map(v => Math.round(v * 10) / 10); }
       else { m.p = simplify(m.p).map(q => [Math.round(q[0] * 10) / 10, Math.round(q[1] * 10) / 10]); }
-      const live = $('#live'); if (live) live.textContent = '';
-      if (ok) doOp({ page: S.page, add: [m], del: [] });
+      if (ok) doOp({ page: n, add: [m], del: [] });
     }
     return;
   }
   // タップ判定：暗記モードでタップ → 表示／非表示を切り替え
   if (!cancelled && tap && tap.id === e.pointerId && Math.hypot(e.clientX - tap.x, e.clientY - tap.y) < 10 && Date.now() - tap.t < 600) {
-    const pt = toPage(e);
+    const n = tap.n; const pt = toPage(e, n);
     if (S.study) {
-      const h = hitTest(pt, 6 / S.scale)[0];
-      if (h) { if (S.revealed.has(h.id)) S.revealed.delete(h.id); else S.revealed.add(h.id); renderMarks(); }
+      const h = hitTest(pt, 6 / S.scale, n)[0];
+      if (h) { setCurPage(n); if (S.revealed.has(h.id)) S.revealed.delete(h.id); else S.revealed.add(h.id); renderMarks(n); }
     } else if (S.tool === 'erase' && e.pointerType === 'touch') {
-      const h = hitTest(pt, 6 / S.scale)[0];
-      if (h) { const arr = pageMarks(); doOp({ page: S.page, add: [], del: [{ m: h, i: arr.indexOf(h) }] }); }
+      const h = hitTest(pt, 6 / S.scale, n)[0];
+      if (h) { const arr = pageMarks(n); doOp({ page: n, add: [], del: [{ m: h, i: arr.indexOf(h) }] }); }
     }
   }
   tap = null;
 }
-stage.addEventListener('pointerup', e => endPointer(e, false));
-stage.addEventListener('pointercancel', e => endPointer(e, true));
-function cancelDraw() { cur = null; const live = $('#live'); if (live) live.textContent = ''; }
+pagesEl.addEventListener('pointerup', e => endPointer(e, false));
+pagesEl.addEventListener('pointercancel', e => endPointer(e, true));
+function cancelDraw() {
+  if (cur && P[cur.n - 1]) { const lv = P[cur.n - 1].svg.querySelector('.live'); if (lv) lv.textContent = ''; }
+  cur = null;
+}
 function eraseAt(pt) {
-  const hits = hitTest(pt, 4 / S.scale); if (!hits.length) return;
-  const arr = pageMarks();
+  const n = cur.n; const hits = hitTest(pt, 4 / S.scale, n); if (!hits.length) return;
+  const arr = pageMarks(n);
   for (const h of hits) { if (cur.del.some(x => x.m.id === h.id)) continue; cur.del.push({ m: h, i: arr.indexOf(h) }); }
   const ids = new Set(cur.del.map(x => x.m.id));
   for (const id of ids) S.marks.tomb[id] = Date.now();
-  S.marks.pages[S.page] = arr.filter(m => !ids.has(m.id));
-  renderMarks();
+  S.marks.pages[n] = arr.filter(m => !ids.has(m.id));
+  renderMarks(n);
 }
 function drawLive() {
-  const live = $('#live'); if (!live || !cur || cur.erase) return; live.textContent = '';
-  drawMark(cur.m, live);
+  if (!cur || cur.erase) return;
+  const lv = P[cur.n - 1].svg.querySelector('.live'); if (!lv) return; lv.textContent = '';
+  drawMark(cur.m, lv, P[cur.n - 1]);
 }
 function simplify(p) {  // 点を間引いて保存データを軽量化（形はほぼ変えない）
   if (p.length < 3) return p;
@@ -1026,12 +1190,12 @@ function simplify(p) {  // 点を間引いて保存データを軽量化（形�
 /* ---------- タッチ：Apple Pencilはスクロールさせず描画、指はスクロール、2本指でピンチ拡大 ---------- */
 let pinch = null;
 scroller.addEventListener('touchstart', e => {
-  if (e.touches.length === 2) {
+  if (e.touches.length === 2 && P.length) {
     cancelDraw();
-    const [a, b] = e.touches; const r = stage.getBoundingClientRect();
+    const [a, b] = e.touches; const pr = pagesEl.getBoundingClientRect();
     const cx = (a.clientX + b.clientX) / 2, cy = (a.clientY + b.clientY) / 2;
-    pinch = { d0: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY), cx0: cx, cy0: cy, cx, cy, k: 1, px: (cx - r.left) / S.scale, py: (cy - r.top) / S.scale, ox: cx - r.left, oy: cy - r.top };
-    stage.style.transformOrigin = `${pinch.ox}px ${pinch.oy}px`;
+    pinch = { d0: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY), cx0: cx, cy0: cy, cx, cy, k: 1, f: focusAt(cx, cy) };
+    pagesEl.style.transformOrigin = `${cx - pr.left}px ${cy - pr.top}px`;
     e.preventDefault();
   } else if (e.touches.length === 1 && e.touches[0].touchType === 'stylus' && !S.study) {
     e.preventDefault();   // Apple Pencilでページがスクロールしないようにする
@@ -1043,25 +1207,24 @@ scroller.addEventListener('touchmove', e => {
     const cx = (a.clientX + b.clientX) / 2, cy = (a.clientY + b.clientY) / 2;
     pinch.k = clamp(Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY) / pinch.d0, 0.25 / S.scale, 6 / S.scale);
     pinch.cx = cx; pinch.cy = cy;
-    stage.style.transform = `translate(${cx - pinch.cx0}px,${cy - pinch.cy0}px) scale(${pinch.k})`;
+    pagesEl.style.transform = `translate(${cx - pinch.cx0}px,${cy - pinch.cy0}px) scale(${pinch.k})`;
     e.preventDefault();
   } else if (e.touches.length === 1 && e.touches[0].touchType === 'stylus' && !S.study) e.preventDefault();
 }, { passive: false });
 const endPinch = e => {
   if (!pinch || e.touches.length >= 2) return;
-  const p = pinch; pinch = null; stage.style.transform = ''; stage.style.transformOrigin = '0 0';
-  if (Math.abs(p.k - 1) > 0.01 || Math.hypot(p.cx - p.cx0, p.cy - p.cy0) > 2) setScale(S.scale * p.k, { px: p.px, py: p.py, cx: p.cx, cy: p.cy });
+  const p = pinch; pinch = null; pagesEl.style.transform = ''; pagesEl.style.transformOrigin = '0 0';
+  if (Math.abs(p.k - 1) > 0.01 || Math.hypot(p.cx - p.cx0, p.cy - p.cy0) > 2) setScale(S.scale * p.k, { ...p.f, cx: p.cx, cy: p.cy });
 };
 scroller.addEventListener('touchend', endPinch); scroller.addEventListener('touchcancel', endPinch);
 document.addEventListener('gesturestart', e => e.preventDefault());
 document.addEventListener('gesturechange', e => e.preventDefault());
 // PC：Ctrl+ホイール / トラックパッドのピンチで拡大縮小
 scroller.addEventListener('wheel', e => {
-  if (!e.ctrlKey) return; e.preventDefault();
-  const r = stage.getBoundingClientRect();
-  setScale(S.scale * Math.exp(-e.deltaY * 0.01), { px: (e.clientX - r.left) / S.scale, py: (e.clientY - r.top) / S.scale, cx: e.clientX, cy: e.clientY });
+  if (!e.ctrlKey || !P.length) return; e.preventDefault();
+  setScale(S.scale * Math.exp(-e.deltaY * 0.01), focusAt(e.clientX, e.clientY));
 }, { passive: false });
-function applyTouchMode() { stage.style.touchAction = (settings.fingerDraw && !S.study) ? 'none' : 'pan-x pan-y'; stage.classList.toggle('drawing', !S.study); }
+function applyTouchMode() { pagesEl.style.touchAction = (settings.fingerDraw && !S.study) ? 'none' : 'pan-x pan-y'; pagesEl.classList.toggle('drawing', !S.study); }
 
 /* ---------- 暗記モード ---------- */
 function scopeMarks() { return S.scope === 'page' ? (S.marks.pages[S.page] || []) : Object.values(S.marks.pages).flat(); }
@@ -1072,7 +1235,7 @@ function updateCount() {
 }
 function setStudy(on) {
   S.study = on; S.revealed.clear(); cancelDraw();
-  updateStudyUI(); applyTouchMode(); renderMarks();
+  updateStudyUI(); applyTouchMode(); renderAllMarks();
 }
 function updateStudyUI() {
   $('#studyBtn').setAttribute('aria-pressed', String(S.study));
@@ -1103,8 +1266,10 @@ $('#undoBtn').onclick = undo; $('#redoBtn').onclick = redo;
 $('#moreBtn').onclick = async () => {
   const v = await dialog({ title: 'マーカーの操作', buttons: [
     { label: 'このページのマーカーをすべて消す', value: 'clear', kind: 'danger' },
+    { label: 'ページの表示方法を変える', value: 'view' },
     { label: '表示の設定', value: 'set' }, { label: '閉じる', value: null }] });
-  if (v === 'clear') {
+  if (v === 'view') viewModeDialog();
+  else if (v === 'clear') {
     const arr = pageMarks(); if (!arr.length) return toast('このページにマーカーはありません');
     const ok = await dialog({ title: '確認', text: `このページのマーカー${arr.length}個を消します（「戻す」で元に戻せます）。`, buttons: [{ label: '消す', value: true, kind: 'danger' }, { label: 'キャンセル', value: false }] });
     if (ok) doOp({ page: S.page, add: [], del: arr.map((m, i) => ({ m, i })) });
@@ -1114,13 +1279,13 @@ $('#studyBtn').onclick = () => setStudy(!S.study);
 $('#studyBtnTop').onclick = () => setStudy(!S.study);
 $('#scPage').onclick = () => { S.scope = 'page'; updateStudyUI(); };
 $('#scAll').onclick = () => { S.scope = 'all'; updateStudyUI(); };
-$('#hideAllBtn').onclick = () => { for (const m of scopeMarks()) S.revealed.delete(m.id); renderMarks(); };
-$('#showAllBtn').onclick = () => { for (const m of scopeMarks()) S.revealed.add(m.id); renderMarks(); };
+$('#hideAllBtn').onclick = () => { for (const m of scopeMarks()) S.revealed.delete(m.id); renderAllMarks(); };
+$('#showAllBtn').onclick = () => { for (const m of scopeMarks()) S.revealed.add(m.id); renderAllMarks(); };
 $('#prevBtn').onclick = () => goPage(S.page - 1);
 $('#nextBtn').onclick = () => goPage(S.page + 1);
 $('#pageIn').onchange = e => goPage(+e.target.value);
 $('#zoomIn').onclick = () => zoomBy(1.2); $('#zoomOut').onclick = () => zoomBy(1 / 1.2);
-$('#fitBtn').onclick = () => { S.fit = true; saveView(); renderPage(false); };
+$('#fitBtn').onclick = fitWidth;
 $('#backBtn').onclick = closeViewer;
 $('#addBtn').onclick = () => $('#filePdf').click();
 $('#menuBtn').onclick = homeMenu;
@@ -1137,7 +1302,7 @@ document.addEventListener('keydown', e => {
   else if (e.key === 'ArrowLeft' || e.key === 'PageUp') goPage(S.page - 1);
 });
 let rzT = 0;
-window.addEventListener('resize', () => { clearTimeout(rzT); rzT = setTimeout(() => { if (S.pdf && S.fit) renderPage(false); }, 150); });
+window.addEventListener('resize', () => { clearTimeout(rzT); rzT = setTimeout(() => { if (P.length && S.fit) fitWidth(); }, 150); });
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden') flushSave(); });
 window.addEventListener('pagehide', () => flushSave());
 // ホーム画面からのドラッグ＆ドロップ（PC）
@@ -1152,10 +1317,15 @@ document.addEventListener('drop', e => { e.preventDefault(); if (!$('#home').hid
   renderHome();
   // PWA：オフライン動作用（同じ場所のアプリファイルだけをキャッシュ。PDFは扱わない）
   if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
-    navigator.serviceWorker.register('sw.js').catch(() => {});
+    const hadCtrl = !!navigator.serviceWorker.controller;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {   // 新しいバージョンが届いたら反映
+      if (!hadCtrl) return;
+      if (!$('#home').hidden) location.reload(); else { window.__needReload = true; toast('新しいバージョンがあります。一覧に戻ると更新されます'); }
+    });
+    navigator.serviceWorker.register('sw.js').then(r => r.update()).catch(() => {});
   }
 })();
-window.__app = { S, DB, settings, mergeMarks, buildBundle, goPage, setStudy, undo, redo, renderHome, openViewer, addFiles, importBackup, setScale };
+window.__app = { get P() { return P; }, viewModeDialog, showPage, zoomBy, setViewMode, S, DB, settings, mergeMarks, buildBundle, goPage, setStudy, undo, redo, renderHome, openViewer, addFiles, importBackup, setScale };
 }
 </script>
 </body>
